@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cloud Intelligence Feed</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: system-ui, sans-serif;
+      background: #0f1117;
+      color: #e2e8f0;
+      min-height: 100vh;
+      padding: 2rem 1rem;
+    }
+
+    header {
+      max-width: 900px;
+      margin: 0 auto 2rem;
+    }
+
+    header h1 { font-size: 1.75rem; font-weight: 700; }
+    header p  { color: #94a3b8; margin-top: 0.5rem; font-size: 0.95rem; }
+
+    .filters {
+      max-width: 900px;
+      margin: 0 auto 1.5rem;
+      display: flex;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+    }
+
+    .filter-btn {
+      padding: 0.4rem 1rem;
+      border-radius: 9999px;
+      border: 1px solid #334155;
+      background: transparent;
+      color: #94a3b8;
+      cursor: pointer;
+      font-size: 0.85rem;
+      min-height: 44px;
+      min-width: 44px;
+      transition: background 0.15s, color 0.15s;
+    }
+
+    .filter-btn.active, .filter-btn:hover {
+      background: #1e40af;
+      color: #fff;
+      border-color: #1e40af;
+    }
+
+    #feed {
+      max-width: 900px;
+      margin: 0 auto;
+      display: grid;
+      gap: 1rem;
+    }
+
+    .card {
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 0.75rem;
+      padding: 1.25rem 1.5rem;
+    }
+
+    .card-meta {
+      font-size: 0.75rem;
+      color: #64748b;
+      margin-bottom: 0.5rem;
+      display: flex;
+      gap: 1rem;
+    }
+
+    .card h2 { font-size: 1rem; font-weight: 600; margin-bottom: 0.5rem; }
+    .card h2 a { color: #93c5fd; text-decoration: none; }
+    .card h2 a:hover { text-decoration: underline; }
+    .card p  { font-size: 0.875rem; color: #94a3b8; line-height: 1.6; }
+
+    .provider-badge {
+      display: inline-block;
+      padding: 0.15rem 0.6rem;
+      border-radius: 9999px;
+      font-size: 0.7rem;
+      font-weight: 600;
+      background: #1e3a5f;
+      color: #93c5fd;
+    }
+
+    #status { text-align: center; color: #64748b; padding: 2rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Cloud Intelligence Feed</h1>
+    <p>Real-time aggregation of AWS updates, security advisories, and architecture insights.</p>
+  </header>
+
+  <div class="filters">
+    <button class="filter-btn active" data-provider="">All</button>
+    <button class="filter-btn" data-provider="AWS">AWS</button>
+  </div>
+
+  <div id="feed">
+    <p id="status">Loading intelligence feed...</p>
+  </div>
+
+  <script>
+    const API_URL = '/api/items'; // proxied through CloudFront
+    let allItems = [];
+
+    async function loadFeed(provider = '') {
+      const url = provider ? `${API_URL}?provider=${provider}` : API_URL;
+      try {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        allItems = data.items || [];
+        renderFeed(allItems);
+      } catch (err) {
+        document.getElementById('status').textContent = 'Failed to load feed. Please try again later.';
+        console.error(err);
+      }
+    }
+
+    function renderFeed(items) {
+      const feed = document.getElementById('feed');
+      if (!items.length) {
+        feed.innerHTML = '<p id="status">No items found.</p>';
+        return;
+      }
+      feed.innerHTML = items.map(item => `
+        <article class="card">
+          <div class="card-meta">
+            <span class="provider-badge">${escHtml(item.provider)}</span>
+            <span>${escHtml(item.published ? new Date(item.published).toLocaleDateString() : '')}</span>
+          </div>
+          <h2><a href="${escHtml(item.link)}" target="_blank" rel="noopener noreferrer">${escHtml(item.title)}</a></h2>
+          <p>${escHtml(item.summary?.slice(0, 200) || '')}${item.summary?.length > 200 ? '…' : ''}</p>
+        </article>
+      `).join('');
+    }
+
+    function escHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    document.querySelectorAll('.filter-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        loadFeed(btn.dataset.provider);
+      });
+    });
+
+    loadFeed();
+  </script>
+</body>
+</html>

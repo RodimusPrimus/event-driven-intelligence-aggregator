@@ -1,0 +1,198 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Event Driven Intelligence Aggregator
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 30
+    MemorySize: 256
+    Environment:
+      Variables:
+        DYNAMODB_TABLE_NAME: !Ref IntelligenceTable
+        SQS_QUEUE_URL: !Ref FeedQueue
+        FEED_TTL_DAYS: !Ref FeedTtlDays
+
+Parameters:
+  FeedTtlDays:
+    Type: Number
+    Default: 30
+    Description: Number of days before a feed item expires
+  CloudFrontCacheTtl:
+    Type: Number
+    Default: 900
+    Description: CloudFront cache TTL in seconds (default 15 min)
+
+Resources:
+
+  # ── DynamoDB ──────────────────────────────────────────────────────────────
+  IntelligenceTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: guid
+          AttributeType: S
+      KeySchema:
+        - AttributeName: guid
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  # ── SQS ───────────────────────────────────────────────────────────────────
+  FeedQueueDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600  # 14 days
+
+  FeedQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 60
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt FeedQueueDLQ.Arn
+        maxReceiveCount: 3
+
+  # ── Lambda: Fetcher ───────────────────────────────────────────────────────
+  FetcherFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../src/fetcher/
+      Handler: index.handler
+      Description: Fetches RSS/Atom feeds and pushes items to SQS
+      Policies:
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt FeedQueue.QueueName
+      Events:
+        Schedule:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: rate(15 minutes)
+            State: ENABLED
+
+  # ── Lambda: Processor ─────────────────────────────────────────────────────
+  ProcessorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../src/processor/
+      Handler: index.handler
+      Description: Processes SQS messages and writes to DynamoDB
+      Policies:
+        - DynamoDBWritePolicy:
+            TableName: !Ref IntelligenceTable
+      Events:
+        SQSTrigger:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt FeedQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  # ── Lambda: API ───────────────────────────────────────────────────────────
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../src/api/
+      Handler: index.handler
+      Description: Returns intelligence items from DynamoDB
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref IntelligenceTable
+      Events:
+        GetItems:
+          Type: HttpApi
+          Properties:
+            Path: /api/items
+            Method: GET
+            ApiId: !Ref HttpApi
+
+  # ── API Gateway ───────────────────────────────────────────────────────────
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins:
+          - "*"
+        AllowMethods:
+          - GET
+
+  # ── S3: Frontend ──────────────────────────────────────────────────────────
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub "${FrontendBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${CloudFrontDistribution}"
+
+  # ── CloudFront ────────────────────────────────────────────────────────────
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        DefaultRootObject: index.html
+        Origins:
+          - Id: S3Origin
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            S3OriginConfig: {}
+            OriginAccessControlId: !Ref OAC
+          - Id: ApiOrigin
+            DomainName: !Sub "${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+            CustomOriginConfig:
+              HTTPSPort: 443
+              OriginProtocolPolicy: https-only
+        DefaultCacheBehavior:
+          TargetOriginId: S3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6  # CachingOptimized
+        CacheBehaviors:
+          - PathPattern: /api/*
+            TargetOriginId: ApiOrigin
+            ViewerProtocolPolicy: redirect-to-https
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad  # CachingDisabled (override per-response Cache-Control)
+            DefaultTTL: !Ref CloudFrontCacheTtl
+            MaxTTL: !Ref CloudFrontCacheTtl
+        HttpVersion: http2
+        PriceClass: PriceClass_100
+
+  OAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${AWS::StackName}-oac"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+Outputs:
+  DashboardUrl:
+    Description: CloudFront distribution URL
+    Value: !Sub "https://${CloudFrontDistribution.DomainName}"
+  ApiEndpoint:
+    Description: API Gateway endpoint
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+  DynamoDBTable:
+    Description: DynamoDB table name
+    Value: !Ref IntelligenceTable
+  FeedQueueUrl:
+    Description: SQS queue URL
+    Value: !Ref FeedQueue
